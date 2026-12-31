@@ -9,11 +9,17 @@
 
 SecureGen is the current project name for GuardianAI. The package metadata and existing application use `guardianai`; the repository URL is [Geethakanna/guardianai](https://github.com/Geethakanna/guardianai).
 
+
 ## What SecureGen protects
+<img width="1498" height="684" alt="WhatsApp Image 2027-01-01 at 2 11 38 AM" src="https://github.com/user-attachments/assets/dc40c3c7-f658-4f71-a7ee-0246c2bd5b94" />
 
 AI agents can treat instructions inside an email, web page, document, memory record, or tool description as if they came from the user. That confusion can turn a harmless request into a sensitive read or an external data transfer.
+<img width="1500" height="675" alt="WhatsApp Image 2027-01-01 at 2 11 37 AM" src="https://github.com/user-attachments/assets/cdac5cc9-b504-47c1-804a-fd13a7d41dd1" />
+
 
 SecureGen places a local security boundary between an agent and its tools. Each proposal is normalized into a provider-neutral action envelope. The kernel attaches source provenance, detects prompt-injection signals, calculates a bounded Taint Proximity Score, and applies deterministic policy rules. The local sandbox then allows, quarantines, pauses for approval, or denies the action before the tool runs.
+<img width="1498" height="684" alt="WhatsApp Image 2027-01-01 at 2 11 38 AM (1)" src="https://github.com/user-attachments/assets/1bb9a274-156c-4504-a358-f44c69b1e4cb" />
+
 
 The current implementation is a review-ready local-kernel MVP. Its tools are simulated sandbox tools, and its LLM helper is optional. Do not connect real email, cloud storage, credentials, or production tools until the hardening items in [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) are resolved.
 
