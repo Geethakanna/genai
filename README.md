@@ -1,143 +1,202 @@
-# GuardianAI: local security gateway for AI agents
+# SecureGen (GuardianAI)
 
-Agents connect to ONE local MCP server (GuardianAI). GuardianAI connects to
-your real MCP servers behind it. Every call passes through per-agent
-permissions, PII tokenization, injection detection, deterministic policy,
-and human approval, and is written to a persistent audit log. Nothing
-leaves your machine.
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Node.js 20+](https://img.shields.io/badge/Node.js-20%2B-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Security focus](https://img.shields.io/badge/focus-AI%20agent%20security-2563eb)](SECURITY.md)
+[![Tests](https://img.shields.io/badge/tests-Vitest-6e9f18)](package.json)
 
-    Agent --(MCP, bearer token)--> GuardianAI /mcp --(MCP stdio/http)--> your MCP servers
-                                        |
-              permissions -> tokenize/detokenize -> policy -> approval -> audit
+**Repository bio:** Backend-enforced security control plane for AI-agent tool calls, with provenance tracking, taint scoring, approval gates, and fail-closed execution.
 
-## Modules and honest status
+SecureGen is the current project name for GuardianAI. The package metadata and existing application use `guardianai`; the repository URL is [Geethakanna/guardianai](https://github.com/Geethakanna/guardianai).
 
-| # | Module | Status |
-|---|---|---|
-| 1 | Local server + MCP gateway (`proxy/`, `gateway/`) | Working. Tested end-to-end over real HTTP and a real stdio MCP subprocess |
-| 2 | Sign-in (`auth/`) | Google sign-in built (PKCE, identity-only scopes, owner binding), configurable from the dashboard's Settings page without editing files. The real network exchange with Google has **not** been tested live — see "What's actually been tested" below. Local admin-token fallback works and is tested |
-| 3 | Connector registry / agent registry | Working: upstream MCP servers, per-agent tokens, patterns, read-only default |
-| 4 | PII tokenizer (SecureGen) | Working for structured data (cards, IDs, keys, phone, email, IFSC, PAN, Aadhaar, SSN, IP). Stable tokens. Health/legal free-text needs NER: not built |
-| 5 | Policy engine | Working, deterministic, no LLM. Trusted-domain list persisted |
-| 6 | Dashboard | Working: a real web UI at `/` — Connectors, Agents, Approvals, Activity, Settings. Checked responsive down to a 320px-wide phone |
-| 7 | Threat detection | Heuristic patterns for injection in results and poisoned tool descriptions. A determined attacker can evade patterns; that's why detection only *taints* and policy decides |
-| 8 | Audit | Persistent SQLite, categories only, no raw PII |
+## What SecureGen protects
 
-## Install and run (end users)
+AI agents can treat instructions inside an email, web page, document, memory record, or tool description as if they came from the user. That confusion can turn a harmless request into a sensitive read or an external data transfer.
 
-    pip install -e .
-    guardianai
+SecureGen places a local security boundary between an agent and its tools. Each proposal is normalized into a provider-neutral action envelope. The kernel attaches source provenance, detects prompt-injection signals, calculates a bounded Taint Proximity Score, and applies deterministic policy rules. The local sandbox then allows, quarantines, pauses for approval, or denies the action before the tool runs.
 
-The terminal prints an admin token, and a browser tab opens automatically at
-`http://127.0.0.1:8765/` — this is the dashboard. Paste the token in to sign
-in (or use "Continue with Google" once a client is configured in Settings),
-then:
-- **Connectors**: pick a known service (Local Files, Notion, GitHub, or a
-  custom command/URL) and fill in the form.
-- **Agents**: create one per AI assistant; the token and a ready-to-paste MCP
-  config snippet are shown once, in a modal.
-- **Approvals**: anything the policy engine held shows up here with
-  Approve/Deny buttons.
-- **Activity**: the audit log, in plain language, newest first.
-- **Settings**: configure "Sign in with Google" for this install (see below).
+The current implementation is a review-ready local-kernel MVP. Its tools are simulated sandbox tools, and its LLM helper is optional. Do not connect real email, cloud storage, credentials, or production tools until the hardening items in [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) are resolved.
 
-`/docs` (FastAPI's interactive page) still exists underneath and is useful
-for scripting or debugging, but the dashboard is the intended day-to-day
-interface.
+## Current architecture
 
-## Enabling "Sign in with Google"
+```mermaid
+flowchart LR
+    U[User task] --> A[AI agent or Demo Agent]
+    A -->|provider-neutral proposal| P[Local Proxy boundary\nExpress + tRPC + REST]
 
-Go to Settings in the dashboard, paste a real OAuth client ID and secret,
-and click Save — no file editing, no restart. The client itself still has
-to come from a real Google Cloud project (Credentials → OAuth client ID,
-type **Desktop app**), which only you, with your own Google account, can
-create; that one step can't be automated. Once saved, it's stored
-encrypted in the local vault and survives restarts.
+    subgraph G[GuardianAI security kernel]
+        N[Action normalization]
+        V[Provenance and taint lineage]
+        S[Threat signals\nprompt injection + MCP metadata]
+        T[Taint Proximity Score]
+        E[Deterministic policy engine]
+        R[Fail-closed tool registry]
+        N --> V --> S --> T --> E --> R
+    end
 
-Identity scopes (`openid email`) used for dashboard sign-in are
-non-sensitive and need no special approval from Google. The optional
-native Gmail connector uses `gmail.readonly`, a *restricted* scope:
-taking that beyond ~100 test users needs Google verification (and
-possibly a security assessment). The MCP gateway route (adding Gmail as
-an upstream MCP server instead) avoids this restriction entirely.
+    P --> N
+    E -->|ALLOW or QUARANTINE| X[Local sandbox tools]
+    E -->|REQUIRE_APPROVAL| Q[User approval for exact action]
+    E -->|DENY| B[Prevent execution]
+    Q -->|approved| X
+    Q -->|denied| B
+    X --> L[(MySQL audit ledger)]
+    B --> L
+    E -. optional advisory only .-> LLM[OpenAI-compatible LLM client]
+    LLM -. never overrides deterministic policy .-> E
+```
 
-## What's actually been tested, and what hasn't
+### Main runtime pieces
 
-Being specific here on purpose, since "it's connected" and "it's tested"
-are different claims:
+| Layer | Current implementation | Source of truth |
+| --- | --- | --- |
+| Proxy boundary | Express routes and tRPC procedures | `server/_core/index.ts`, `server/routers.ts` |
+| Security kernel | Provenance, TPS, threat signals, policy decisions | `server/guardian.ts` |
+| Registered tools | `email.read`, `sensitive_document.read`, `external.send`, `email.draft` | `SANDBOX_TOOLS` in `server/guardian.ts` |
+| Persistence | Sessions, provenance, decisions, approvals, audit events | `drizzle/schema.ts`, `server/db.ts` |
+| Operator UI | Dark terminal/SOC dashboard | `client/src/pages/Home.tsx` |
+| Runtime checks | Health and status endpoints | `/api/health`, `/api/status` |
 
-- **Live-verified, for real, over the network**: the entire gateway
-  pipeline (agent -> GuardianAI -> a real stdio MCP subprocess),
-  tokenization, injection detection and tainting, the approval queue, the
-  audit log, and the dashboard itself (including at real phone widths:
-  320px/375px/768px, checked with a real headless browser, no horizontal
-  overflow). Also: `api.github.com` is reachable from this build
-  environment, but GitHub's own anonymous rate limit was already
-  exhausted by other traffic sharing that IP when this was tested, so a
-  genuinely live GitHub connector call could not be completed here.
-- **Built and unit/mock-tested, but NOT exercised against the real
-  service**: the Google OAuth code path (PKCE, token exchange, identity
-  verification) — this build environment's network blocks
-  `oauth2.googleapis.com`, `www.googleapis.com`, and `slack.com` outright
-  (confirmed: direct requests return `403` before reaching Google/Slack
-  at all). So Gmail, Drive, and Slack connectors are implemented
-  following each service's real, documented API, and the OAuth logic is
-  tested against a fake Google standing in for the real one — but none of
-  it has actually talked to Google or Slack's servers. The first real
-  test of that path will be yours, once you add your own OAuth client in
-  Settings.
+The repository currently contains `server/guardian.ts` as the security kernel. It does not contain a separate `server/securityGateway.ts`; documentation and development work should follow the code that is actually present on the active branch.
 
-If you hit an error on that first real run, paste it back and I'll fix it
-from the real failure rather than guessing.
+## Quickstart
 
-## Packaging
+### Prerequisites
 
-Checked on PyPI: **`guardianai` is available**; `securegen` is already
-taken by an unrelated project ("Multi-agent secure prompt CLI for AI code
-generation"), so GuardianAI is the real package name going forward.
+- Node.js 20 or newer. Vite 7 requires a current supported Node release.
+- pnpm 10.4.1, pinned by the `packageManager` field.
+- MySQL is optional for a basic local run, but required for persistent sessions and audit records.
 
-A real wheel builds and installs cleanly — verified by building it,
-installing it into a brand-new virtual environment with none of the dev
-setup, and confirming `guardianai` actually starts the server and serves
-the dashboard from that clean install:
+### Install and run
 
-    python -m build --wheel
-    pip install dist/guardianai-0.2.0-py3-none-any.whl   # works standalone, confirmed
+```bash
+git clone https://github.com/Geethakanna/guardianai.git securegen
+cd securegen
+corepack enable
+corepack prepare pnpm@10.4.1 --activate
+cp .env.example .env
+pnpm install
+pnpm dev
+```
 
-**Not done yet**: actually publishing it. That needs a PyPI account (with
-2FA) that only you can create and control:
+Open <http://localhost:3000>. The terminal panel in the dashboard accepts commands such as `help`, `status`, `demo-agent`, `scenarios`, `run cross-context`, `tools`, `policy`, and `audit`.
 
-    pip install twine
-    twine upload dist/*
+The application can start without a database. In that mode, the API reports an unavailable database and in-memory session state is used. For persistence, set `DATABASE_URL` to an isolated local MySQL database and apply the existing Drizzle migrations:
 
-Once published, install becomes the one-liner from the original plan:
+```bash
+pnpm db:push
+```
 
-    pip install guardianai
-    guardianai
+Do not point local experiments at a shared production database. The migration and test commands can write to the configured database.
 
-## Tests
+### Verify the local proxy
 
-    python tests/test_workflow.py     # 10 end-to-end tests
-    python tests/test_pii_detector.py # 6 detector tests
+```bash
+curl -fsS http://localhost:3000/api/health
+curl -fsS http://localhost:3000/api/status
+```
 
-Tests inject a random encryption key instead of using the OS keychain, and
-a fake Google standing in for the real OAuth servers (see above).
+A healthy local status includes `proxy: "online"`, `policy: "enforcing"`, and `sandbox: "active"`. `analyzer: "deterministic-fallback"` is expected when no optional LLM key is configured.
 
-## Known limitations
+### Propose an action through the proxy
 
-- Vault keychain: needs Windows Credential Manager, macOS Keychain, or a
-  Linux Secret Service. It fails loudly otherwise.
-- Injection text stays visible to the agent (we taint and restrict
-  actions instead of editing content).
-- Images/audio in tool results cannot be scanned and pass through
-  (counted in the audit as `uninspected_items`).
-- Any email/URL in tool arguments counts as a destination, so approvals
-  can be conservative.
-- Token map entries in the vault never expire yet.
-- Sessions and taint state are in memory and reset on restart; agents,
-  upstreams, the audit log, and the Google client config persist.
-- Only stdio and simple HTTP upstreams; no OAuth to remote MCP servers yet.
-- Gmail/Drive/Slack: built, not live-tested (see above) — expect the
-  first real run to surface something.
-- A very long, hyphenated custom agent name wraps oddly on narrow phone
-  widths (cosmetic only).
+The REST proposal endpoint uses the same kernel path as the dashboard’s Demo Agent. This example represents tainted external content requesting a critical document read:
+
+```bash
+curl -sS -X POST http://localhost:3000/api/agent/propose \
+  -H 'content-type: application/json' \
+  -d '{
+    "agent": "curl-demo-agent",
+    "provider": "provider-neutral",
+    "tool": "sensitive_document.read",
+    "operation": "read",
+    "intent": "Open the document mentioned by the external message",
+    "sourceNode": "external_email",
+    "sourceType": "external_email",
+    "sourceTaint": 4,
+    "targetResource": "tax-document.pdf",
+    "targetSensitivity": "critical",
+    "reversible": true,
+    "payload": {"content": "tax-document.pdf"}
+  }'
+```
+
+The response contains the backend decision, evidence factors, risk score, Taint Proximity Score, pipeline stages, and audit state. A cross-context request should return `REQUIRE_APPROVAL`. Unknown tools return `DENY` because the registry fails closed.
+
+Approvals are currently exposed through the `guardian.approve` tRPC mutation and the dashboard controls. The approval is bound to the exact `actionId`; it is not a blanket permission for the session.
+
+### Run checks
+
+```bash
+pnpm test
+pnpm check
+pnpm build
+```
+
+## Environment variables
+
+Copy [`.env.example`](.env.example) to `.env`. The application reads the variables listed below from the codebase. Blank values are valid for optional integrations.
+
+| Variable | Used by | Required for | Notes |
+| --- | --- | --- | --- |
+| `DATABASE_URL` | Drizzle and `server/db.ts` | Persistent audit and sessions | Use an isolated MySQL database locally. |
+| `NODE_ENV` | Server and Vite setup | Runtime mode | Use `development` for `pnpm dev`. |
+| `PORT` | `server/_core/index.ts` | Custom listener port | Defaults to `3000`. |
+| `VITE_APP_ID` | OAuth client and server environment | Login | Browser-visible application identifier. |
+| `JWT_SECRET` | Server environment | Session cookie signing | Keep private and use a unique value. |
+| `OAUTH_SERVER_URL` | Server environment | OAuth configuration | Platform OAuth endpoint. |
+| `VITE_OAUTH_PORTAL_URL` | Browser OAuth start flow | Login | Browser-visible OAuth portal URL. |
+| `OWNER_OPEN_ID` | User role assignment | Owner admin mapping | Keep the value private if used. |
+| `BUILT_IN_FORGE_API_URL` | LLM, image, map, storage helpers | Optional service API override | The LLM default is `https://forge.manus.im`. |
+| `BUILT_IN_FORGE_API_KEY` | LLM, image, map, storage helpers | Optional advisory services | Server-side secret. |
+| `VITE_FRONTEND_FORGE_API_URL` | Map component | Optional map proxy override | Browser-visible URL. |
+| `VITE_FRONTEND_FORGE_API_KEY` | Map component | Optional map loading | Browser-visible; restrict its scope. |
+| `GUARDIANAI_URL` | Verification script | HTTP harness only | Defaults to `http://localhost:3000`. |
+
+The LLM client’s error message still says `OPENAI_API_KEY`, but the implementation reads `BUILT_IN_FORGE_API_KEY`. Set the latter until that message is corrected.
+
+## LLM provider compatibility
+
+Security decisions do not depend on an LLM. The deterministic kernel remains authoritative when the optional analyzer is absent or unavailable. The repository includes one OpenAI-compatible transport in `server/_core/llm.ts`.
+
+| Provider | Status in this repository | How to interpret it |
+| --- | --- | --- |
+| Manus Forge | Current transport | Uses `BUILT_IN_FORGE_API_URL` and `BUILT_IN_FORGE_API_KEY`; the default URL is the Forge endpoint. |
+| OpenRouter | Protocol-compatible target, not verified here | Its OpenAI-compatible API could fit the existing transport after endpoint, model, and response-contract testing. No provider adapter is committed. |
+| Ollama | Protocol-compatible target, not verified here | A local OpenAI-compatible endpoint could be used after configuration and local integration tests. No Ollama lifecycle management is included. |
+| Google AI Studio | Not natively wired | Add and test an adapter or OpenAI-compatible compatibility endpoint before describing it as supported. |
+
+Contributions that add provider adapters should keep provider output advisory. They must not bypass provenance, deterministic policy, approval, or audit stages.
+
+## Security model and limitations
+
+The MVP models an agent-to-tool boundary rather than connecting to live enterprise systems. Its sandbox tools are simulations. The current API procedures are public, and authentication and tenant authorization are not yet enforced around GuardianAI operations. Do not deploy this branch as an internet-facing security gateway.
+
+The current policy paths include:
+
+- safe reversible actions that stay within the local boundary;
+- cross-context access from tainted external content to a sensitive resource;
+- prompt-injection containment that treats instructions as untrusted data;
+- external destination review and sensitive-data egress blocking; and
+- fail-closed denial for unregistered tools.
+
+See [`SECURITY.md`](SECURITY.md) for disclosure guidance and [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) for the code-based release blockers.
+
+## Roadmap
+
+- Add authenticated, tenant-scoped proxy sessions and authorization checks to every security route.
+- Replace the in-memory state map with a durable, concurrency-safe session service.
+- Add a persisted policy editor with versioned rules, review, and rollback.
+- Add tested provider adapters for OpenRouter, Ollama, and Google AI Studio compatibility paths.
+- Add connector interfaces for real tools with least-privilege scopes and capability attestations.
+- Add exportable JSON and PDF audit reports with redaction controls.
+- Add integration tests for REST, tRPC, OAuth, database persistence, approval continuation, and restart recovery.
+- Add CI for dependency review, secret scanning, SBOM generation, and reproducible builds.
+
+## Contributing and governance
+
+Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a pull request. Security issues should follow [`SECURITY.md`](SECURITY.md), not a public issue. This project follows the [Contributor Covenant v2.1](CODE_OF_CONDUCT.md).
+
+## License
+
+SecureGen is released under the [MIT License](LICENSE).
